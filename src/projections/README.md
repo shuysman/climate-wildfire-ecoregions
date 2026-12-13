@@ -30,9 +30,9 @@ from November 2023.
 
 ## Prerequisites
 
-1. **gridMET historical data** at `$THREDDS_ROOT/gridmet/` (vpd, tmmx, tmmn)
+1. **gridMET historical data** at `$THREDDS_ROOT/gridmet/` (`vpd`; `tmmx`/`tmmn` only needed for legacy `GDD_15`)
 2. **MACA v2 downloads** at `$THREDDS_ROOT/data/MACA/sien/forecasts/daily/`
-   (120 files: 20 GCMs × 2 scenarios × 3 vars)
+   (120 files: 20 GCMs × 2 scenarios × 3 vars; only `vpd` is used by the current VPD-only pipeline — `tmmx`/`tmmn` are unused legacy downloads from the earlier `GDD_15` configuration)
 3. **Ecoregion shapefile** at `data/us_eco_l3/us_eco_l3.shp`
 4. **MTBS fire polygons** at `data/mtbs_polys_plus_cover_ecoregion.gpkg`
 5. **LANDFIRE classified cover** at `data/classified_cover/ecoregion_5_classified.tif`
@@ -118,9 +118,12 @@ Outputs per year (in `$THREDDS_ROOT/data/MACA/sien/projections/<MODEL>/<SCENARIO
 
 Scripts skip years where output files already exist — safe to stop and resume.
 
-### 5. Compute days-above-threshold summaries (~5 min/year, parallelize)
+### 5. Compute days-above-threshold summaries (per GCM/scenario/year)
 
-Combines forest/non-forest at 30m LANDFIRE resolution using classified cover:
+Counts the number of days per year exceeding four fire danger thresholds
+(`0.50`, `0.75`, `0.90`, `0.95`) at 4km resolution, keeping forest and
+non-forest separate (30m resampling and cover-mask combination are deferred to
+the ensemble step):
 
 ```bash
 podman run --rm \
@@ -132,7 +135,91 @@ podman run --rm \
 
 Optional year range: `... compute_thresholds.R BNU-ESM rcp45 2050 2099`
 
-Outputs per year: `<YEAR>_days_above_thresholds.tif` (30m GeoTIFF, ~15 MB, 4 threshold layers)
+Or run across all 40 GCM/scenario combinations:
+
+```bash
+bash src/projections/run_thresholds.sh --parallel 4
+```
+
+Outputs per year (in `$THREDDS_ROOT/data/MACA/sien/projections/<MODEL>/<SCENARIO>/`):
+- `<YEAR>_days_above_thresholds_forest.nc` — 4km NetCDF with 4 variables (`days_above_50`, `days_above_75`, `days_above_90`, `days_above_95`)
+- `<YEAR>_days_above_thresholds_non_forest.nc` — 4km NetCDF with the same 4 variables
+
+### 6. Compute multi-GCM period ensembles and 30m combined rasters
+
+Aggregates per-year 4km day counts into three multi-decadal periods and across
+all 20 GCMs using CDO (`compute_period_ensemble.sh`), then resamples to 30m
+(nearest-neighbor) and combines forest/non-forest using the LANDFIRE classified
+cover mask (`ensemble_to_30m.R`):
+
+```bash
+# All scenarios (rcp45, rcp85) and periods (near_term, mid_century, end_century)
+bash src/projections/run_ensembles.sh
+
+# Or a single scenario:
+bash src/projections/run_ensembles.sh rcp45
+
+# Or a single scenario + period:
+bash src/projections/compute_period_ensemble.sh rcp45 mid_century
+```
+
+**Time periods**:
+- `near_term`: 2021–2040 (20 years)
+- `mid_century`: 2041–2060 (20 years)
+- `end_century`: 2070–2099 (30 years)
+
+**Aggregation order**:
+1. **Per-GCM period mean** (`cdo ensmean` across all years in the period for each GCM)
+2. **Across-GCM ensemble statistics** (`mean`, `median`, `q25`, `q75` across the 20 GCM period means)
+3. **30m cover-combined GeoTIFF** (nearest-neighbor resample of 4km forest and non-forest ensemble grids to 30m LANDFIRE grid, selecting forest or non-forest per pixel via `ecoregion_5_classified.tif`)
+
+## Output Directory Structure
+
+All projection inputs, intermediates, and final products live under
+`$THREDDS_ROOT/data/MACA/sien/`:
+
+```text
+$THREDDS_ROOT/data/MACA/sien/
+├── forecasts/
+│   └── daily/
+│       ├── vpd_<MODEL>_<SCENARIO>_2006-2099_daily_sien.nc               # Raw MACA v2 daily VPD (4km, used by pipeline)
+│       ├── {tmmx,tmmn}_<MODEL>_<SCENARIO>_2006-2099_daily_sien.nc       # Raw MACA v2 daily Tmax/Tmin (legacy, unused)
+│       ├── vpd_rolled_3_<MODEL>_<SCENARIO>_2006-2099_daily_sien.nc      # 3-day rolling mean VPD (forest predictor)
+│       └── vpd_rolled_17_<MODEL>_<SCENARIO>_2006-2099_daily_sien.nc     # 17-day rolling mean VPD (non-forest predictor)
+│
+├── projections/
+│   ├── <MODEL>_<SCENARIO>.log                                           # Step 4 run logs
+│   ├── <MODEL>_<SCENARIO>_thresholds.log                                # Step 5 run logs
+│   └── <MODEL>/                                                         # 20 CMIP5 GCMs (e.g., BNU-ESM, CCSM4, ...)
+│       └── <SCENARIO>/                                                  # rcp45 or rcp85
+│           ├── <YEAR>_fire_danger_forest.nc                             # Daily forest fire danger (0–1), 4km NetCDF
+│           ├── <YEAR>_fire_danger_non_forest.nc                         # Daily non-forest fire danger (0–1), 4km NetCDF
+│           ├── <YEAR>_days_above_thresholds_forest.nc                   # Annual days > threshold (forest), 4km NetCDF
+│           └── <YEAR>_days_above_thresholds_non_forest.nc               # Annual days > threshold (non-forest), 4km NetCDF
+│
+└── ensemble_thresholds/
+    ├── <SCENARIO>_run.log                                               # Step 6 ensemble run logs
+    └── <SCENARIO>/                                                      # rcp45 or rcp85
+        ├── 4km/
+        │   ├── <PERIOD>_ens_<STAT>_forest.nc                            # 4km across-GCM period-mean days > threshold (forest)
+        │   └── <PERIOD>_ens_<STAT>_non_forest.nc                        # 4km across-GCM period-mean days > threshold (non-forest)
+        └── <PERIOD>_ensemble_<STAT>_days_above_thresholds.tif           # Final 30m cover-combined GeoTIFF (4 bands)
+```
+
+### Guide to Output Products
+
+| Product | Path Pattern | Resolution / Format | Contents |
+| :--- | :--- | :--- | :--- |
+| **Daily Fire Danger** | `projections/<MODEL>/<SCENARIO>/<YEAR>_fire_danger_{forest,non_forest}.nc` | 4km (1/24° gridMET grid), NetCDF | Daily eCDF fire danger values (`0`–`1`), one layer per day of `<YEAR>`, separate files for forest (`fire_danger_forest`) and non-forest (`fire_danger_non_forest`). |
+| **Annual Days Above Threshold (per GCM)** | `projections/<MODEL>/<SCENARIO>/<YEAR>_days_above_thresholds_{forest,non_forest}.nc` | 4km, NetCDF | Count of days in `<YEAR>` exceeding fire danger thresholds. Four CF variables: `days_above_50` (>0.50), `days_above_75` (>0.75), `days_above_90` (>0.90), `days_above_95` (>0.95). |
+| **4km Period Ensemble Stats** | `ensemble_thresholds/<SCENARIO>/4km/<PERIOD>_ens_<STAT>_{forest,non_forest}.nc` | 4km, NetCDF | Mean annual days above threshold over `<PERIOD>` (`near_term`, `mid_century`, `end_century`), summarized across all 20 GCMs by `<STAT>` (`mean`, `median`, `q25`, `q75`). Same 4 variables (`days_above_50/75/90/95`). |
+| **30m Cover-Combined Ensemble Maps** *(primary shareable product)* | `ensemble_thresholds/<SCENARIO>/<PERIOD>_ensemble_<STAT>_days_above_thresholds.tif` | 30m (LANDFIRE grid), Cloud-friendly tiled DEFLATE GeoTIFF (`FLT4S`) | Final map combining forest and non-forest 4km ensemble stats via the 30m LANDFIRE cover mask. 4 bands named `<stat>_days_above_50`, `<stat>_days_above_75`, `<stat>_days_above_90`, `<stat>_days_above_95` (e.g., `median_days_above_90` = ensemble median of average annual days with fire danger > 0.90). |
+
+**Interpreting values**:
+- **Predictors**: Derived solely from MACA v2 daily Vapor Pressure Deficit (VPD) — **3-day rolling mean VPD** for forest pixels and **17-day rolling mean VPD** for non-forest pixels.
+- **Fire danger (`0`–`1`)**: Empirical CDF value representing the historical probability/rank of fire occurrence given the pixel's rolled-VPD percentile (trained on gridMET + MTBS fire history).
+- **Days above threshold (`50`, `75`, `90`, `95`)**: Average number of days per year exceeding fire danger `0.50`, `0.75`, `0.90`, or `0.95`.
+- **Ensemble statistics (`mean`, `median`, `q25`, `q75`)**: Summary across the 20 CMIP5 GCMs of each model's period-average annual day count. `q25` and `q75` give the interquartile range (inter-model spread).
 
 ## Resource Requirements
 
